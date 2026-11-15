@@ -67,6 +67,18 @@ class OrganizeConnectorContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), row)
 
+    def test_b19_escaped_angle_and_caret_display_keeps_original_body(self):
+        helper = ORGANIZE_REFERENCE.parent.parent / "scripts" / "organize_body.py"
+        row = {"Name": "v<z^", "收获": r"\beta^{MF}", "改进": ""}
+        rendered = {"Name": r"v\<z\^", "收获": r"\beta\^{MF}", "改进": ""}
+        result = subprocess.run(
+            [sys.executable, "-B", str(helper)],
+            input=json.dumps({"fields": list(row), "row": row, "properties": rendered}),
+            text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), row)
+
     def test_uses_one_bounded_parameterized_query(self):
         self.assertEqual(1, self.real_read.count("SELECT url, createdTime"))
         expected_query = (

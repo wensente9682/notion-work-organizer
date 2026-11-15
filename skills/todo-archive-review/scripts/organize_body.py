@@ -27,7 +27,7 @@ def canonical_body(fields, row, properties):
             # Accept the observed paragraph envelope or Markdown escaping only when the SQL text corroborates it.
             paragraph = re.fullmatch(r"<p>\n(.*?)\n</p>", rendered, flags=re.DOTALL)
             shown = paragraph[1] if paragraph else rendered
-            if re.sub(r"\\([\\`*_{}\[\]()#+\-.!>])", r"\1", shown).strip() != value:
+            if re.sub(r"\\([\\`*_{}\[\]()#+\-.!><^])", r"\1", shown).strip() != value:
                 raise ValueError
         body[field] = value.strip() if index else value
     return body
