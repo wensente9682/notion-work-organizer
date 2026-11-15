@@ -276,6 +276,19 @@ For real-mode connector candidate reads, use this narrow mixed read path:
 6. Render the existing read-only candidate preview with the validated task,
    category, takeaway, improvement, page identity/URL, and system times.
 
+When a preview stops on an unsupported text format, name the blocked item and
+field if known, explain that the preview is incomplete, and keep the source
+unchanged by default. Use plain language, such as “Organize couldn't verify
+the formatting in this item's takeaway. Would you like to keep it as is or
+remove bold from the highlighted phrase and retry?”
+
+Offer a format change only when the exact item, field, text span, and change
+can be identified. Wait for explicit approval of that change before editing
+Notion. Change only the approved formatting and read the field back to verify
+the text is unchanged before retrying the normal preview. If the edit or
+readback cannot be verified, stop and report why. When the body check already
+passes, preserve the original formatting and show the candidate as usual.
+
 Use this body gate again for real-mode `ok`, `dismiss`, and `confirm`.
 Re-read the exact source row with a bounded parameterized SQL query and
 fetch the same page. Bind the SQL-returned URL for exact lookups (the fetch
