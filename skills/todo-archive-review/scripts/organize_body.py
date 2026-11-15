@@ -24,9 +24,28 @@ def canonical_body(fields, row, properties):
         if not isinstance(value, str) or not isinstance(rendered, str):
             raise ValueError
         if value != rendered:
-            # Accept the observed paragraph envelope or Markdown escaping only when the SQL text corroborates it.
+            # Accept paragraph, bold, or Markdown rendering only when the SQL text corroborates it.
             paragraph = re.fullmatch(r"<p>\n(.*?)\n</p>", rendered, flags=re.DOTALL)
             shown = paragraph[1] if paragraph else rendered
+            opening = None
+            tags = []
+            for tag in re.finditer(r"</?b>", shown):
+                backslashes = len(shown[:tag.start()]) - len(shown[:tag.start()].rstrip("\\"))
+                if backslashes % 2:
+                    continue
+                if tag.group() == "<b>":
+                    if opening is not None:
+                        raise ValueError
+                    opening = tag
+                elif opening is None:
+                    raise ValueError
+                else:
+                    tags.extend((opening, tag))
+                    opening = None
+            if opening is not None:
+                raise ValueError
+            for tag in reversed(tags):
+                shown = shown[:tag.start()] + shown[tag.end():]
             if re.sub(r"\\([\\`*_{}\[\]()#+\-.!><^])", r"\1", shown).strip() != value:
                 raise ValueError
         body[field] = value.strip() if index else value

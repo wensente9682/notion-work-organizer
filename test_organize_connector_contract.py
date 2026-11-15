@@ -79,6 +79,57 @@ class OrganizeConnectorContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), row)
 
+    def test_b19_bold_formatting_keeps_sql_text_distinct_from_literal_tags(self):
+        helper = ORGANIZE_REFERENCE.parent.parent / "scripts" / "organize_body.py"
+
+        def run(text, shown):
+            row = {"Name": "Example", "收获": text, "改进": ""}
+            return subprocess.run(
+                [sys.executable, "-B", str(helper)],
+                input=json.dumps({"fields": list(row), "row": row, "properties": {**row, "收获": shown}}),
+                text=True, capture_output=True, check=False,
+            )
+
+        # Bare tags represent formatting; escaped tags represent literal user text.
+        styled = run("before bold after", "before <b>bold</b> after")
+        self.assertEqual(styled.returncode, 0, styled.stderr)
+        self.assertEqual(json.loads(styled.stdout)["收获"], "before bold after")
+
+        literal = run("<b>bold</b>", r"\<b>bold\</b>")
+        self.assertEqual(literal.returncode, 0, literal.stderr)
+        self.assertEqual(json.loads(literal.stdout)["收获"], "<b>bold</b>")
+
+        # An archive target containing literal tags cannot verify against plain source text.
+        literal_archive_target = run("bold", r"\<b>bold\</b>")
+        self.assertNotEqual(literal_archive_target.returncode, 0)
+        self.assertEqual(literal_archive_target.stdout, "")
+
+        multiline = run("first\nsecond", "<b>first\nsecond</b>")
+        self.assertEqual(multiline.returncode, 0, multiline.stderr)
+        self.assertEqual(json.loads(multiline.stdout)["收获"], "first\nsecond")
+
+        even_slashes = run(r"\bold", r"\\<b>bold</b>")
+        self.assertEqual(even_slashes.returncode, 0, even_slashes.stderr)
+        self.assertEqual(json.loads(even_slashes.stdout)["收获"], r"\bold")
+
+        odd_slashes = run(r"\<b>x</b>", r"\\\<b>x\</b>")
+        self.assertEqual(odd_slashes.returncode, 0, odd_slashes.stderr)
+        self.assertEqual(json.loads(odd_slashes.stdout)["收获"], r"\<b>x</b>")
+
+        for text, shown in (
+            ("<b>\nx\n</b>", "<b><b>\nx\n</b></b>"),
+            ("x</b>", "<b>x</b></b>"),
+            ("<b>x", "<b><b>x</b>"),
+        ):
+            with self.subTest(shown=shown):
+                invalid = run(text, shown)
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertEqual(invalid.stdout, "")
+
+        exact_literal = run("<b><b>x</b></b>", "<b><b>x</b></b>")
+        self.assertEqual(exact_literal.returncode, 0, exact_literal.stderr)
+        self.assertEqual(json.loads(exact_literal.stdout)["收获"], "<b><b>x</b></b>")
+
     def test_uses_one_bounded_parameterized_query(self):
         self.assertEqual(1, self.real_read.count("SELECT url, createdTime"))
         expected_query = (
