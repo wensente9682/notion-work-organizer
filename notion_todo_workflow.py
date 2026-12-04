@@ -532,6 +532,7 @@ def real_page_body(page: dict[str, Any], config: dict[str, Any]) -> dict[str, st
             for piece in pieces
         ):
             raise WorkflowError("Organize body property is missing or malformed.")
+        # API plain_text is literal; unescaping it would change approved fingerprints.
         value = "".join(piece["plain_text"] for piece in pieces)
         body[key] = value if kind == "title" else value.strip()
     return body
@@ -1569,6 +1570,44 @@ def effective_records(records: list[dict[str, Any]], state: dict[str, Any]) -> l
             continue
         effective.append(item)
     return effective
+
+
+def source_removal_completed(record: dict[str, Any], state: dict[str, Any]) -> bool:
+    if record.get("status") == "removed" or record.get("removed") is True:
+        return True
+    source_id = notion_id(record.get("source_page_id", ""))
+    operation = record.get("operation_id")
+    if not source_id or not operation:
+        return False
+    target_id = notion_id(record.get("target_page_id", ""))
+    return any(
+        notion_id(done.get("source_page_id", "")) == source_id
+        and done.get("operation_id") == operation
+        and notion_id(done.get("target_page_id", "")) == target_id
+        for done in state.get("removed", [])
+    )
+
+
+def source_removal_recorded(record: dict[str, Any], state: dict[str, Any]) -> bool:
+    source_id = notion_id(record.get("source_page_id", ""))
+    if not source_id:
+        return False
+    completed = list(state.get("removed", []))
+    completed.extend(
+        item
+        for bucket in ("moved", "manual_matches", "dismissed", "empty_cleanup")
+        for item in state.get(bucket, [])
+        if item.get("status") == "removed" or item.get("removed") is True
+    )
+    return any(notion_id(item.get("source_page_id", "")) == source_id for item in completed)
+
+
+def has_pending_source_removal(state: dict[str, Any]) -> bool:
+    return any(
+        not source_removal_completed(record, state)
+        for bucket in ("moved", "manual_matches", "dismissed", "empty_cleanup")
+        for record in state.get(bucket, [])
+    )
 
 
 def moved_source_ids(state: dict[str, Any]) -> set[str]:
@@ -3171,6 +3210,9 @@ def command_undo(args: argparse.Namespace) -> None:
     undone = 0
     undone_moved = 0
     for record in moved:
+        if source_removal_completed(record, state) or source_removal_recorded(record, state):
+            remaining.append(record)
+            continue
         if (
             record.get("batch_id") == current_batch_id
             and record.get("batch_number") in selected
@@ -3213,6 +3255,9 @@ def command_undo(args: argparse.Namespace) -> None:
         else:
             remaining.append(record)
     for record in dismissed:
+        if source_removal_completed(record, state) or source_removal_recorded(record, state):
+            remaining_dismissed.append(record)
+            continue
         if record.get("batch_id") == current_batch_id and record.get("batch_number") in selected:
             backup_record(
                 state,
@@ -3302,24 +3347,52 @@ def command_done(args: argparse.Namespace) -> None:
         print("\nNo source rows are waiting for final source removal.")
 
 
+def remember_completed_source_removals(state: dict[str, Any], state_path: Path) -> None:
+    completed = state.setdefault("removed", [])
+    state_changed = False
+    for bucket in ("moved", "manual_matches", "dismissed", "empty_cleanup"):
+        for record in state.get(bucket, []):
+            if record.get("status") != "removed" and record.get("removed") is not True:
+                continue
+            identity = (
+                notion_id(record.get("source_page_id", "")),
+                record.get("operation_id"),
+                notion_id(record.get("target_page_id", "")),
+            )
+            if any(
+                (
+                    notion_id(done.get("source_page_id", "")),
+                    done.get("operation_id"),
+                    notion_id(done.get("target_page_id", "")),
+                ) == identity
+                for done in completed
+            ):
+                continue
+            completed.append(dict(record, removed=True))
+            state_changed = True
+    for bucket in ("moved", "manual_matches", "dismissed", "empty_cleanup"):
+        pending = [record for record in state.get(bucket, []) if not source_removal_completed(record, state)]
+        if len(pending) != len(state.get(bucket, [])):
+            state[bucket] = pending
+            state_changed = True
+    if state_changed:
+        save_json(state_path, state)
+
+
 def command_confirm(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     require_real_command_allowed(config, "confirm")
     state = load_json(args.state, {"batch": [], "moved": [], "skipped": []})
+    remember_completed_source_removals(state, args.state)
     if not state.get("awaiting_done_confirm"):
         print("No done confirmation is waiting.")
         return
-    if state.get("needs_review") and not any(
-        state.get(bucket) for bucket in ("moved", "manual_matches", "dismissed", "empty_cleanup")
-    ):
+    if state.get("needs_review") and not has_pending_source_removal(state):
         removed = []
     else:
         removed = finalize_source_removal(config, state, args.state)
     state = load_json(args.state, {"batch": [], "moved": [], "skipped": []})
-    state["awaiting_done_confirm"] = bool(
-        state.get("moved") or state.get("manual_matches") or state.get("dismissed")
-        or state.get("empty_cleanup") or state.get("needs_review")
-    )
+    state["awaiting_done_confirm"] = has_pending_source_removal(state) or bool(state.get("needs_review"))
     save_json(args.state, state)
     if state["awaiting_done_confirm"]:
         print("pending rows still need review; fix them and run `confirm` again")
@@ -3334,13 +3407,19 @@ def command_confirm(args: argparse.Namespace) -> None:
 
 
 def finalize_source_removal(config: dict[str, Any], state: dict[str, Any], state_path: Path) -> list[dict[str, Any]]:
-    moved = [dict(record, _state_bucket="moved") for record in state.get("moved", [])]
-    moved.extend(dict(record, _state_bucket="manual_matches") for record in state.get("manual_matches", []))
-    moved.extend(dict(record, _state_bucket="dismissed") for record in state.get("dismissed", []))
-    moved.extend(dict(record, _state_bucket="empty_cleanup") for record in state.get("empty_cleanup", []))
+    remember_completed_source_removals(state, state_path)
+    moved = [
+        dict(record, _state_bucket=bucket)
+        for bucket in ("moved", "manual_matches", "dismissed", "empty_cleanup")
+        for record in state.get(bucket, [])
+        if not source_removal_completed(record, state)
+    ]
     client = get_client()
     if not moved:
-        moved = ledger_pending_removal_records(config, client)
+        moved = [
+            record for record in ledger_pending_removal_records(config, client)
+            if not source_removal_completed(record, state)
+        ]
         if not moved:
             print("No source rows pending removal.")
             return []
@@ -3376,7 +3455,7 @@ def finalize_source_removal(config: dict[str, Any], state: dict[str, Any], state
     remaining_empty_cleanup = []
     removed = []
     needs_review = []
-    attempted_ops = {record.get("operation_id") for record in moved if record.get("operation_id")}
+    attempted_ops: set[str] = set()
     uncertain_ops = {
         record.get("operation_id"): record
         for record in state.get("needs_review", [])
@@ -3392,13 +3471,22 @@ def finalize_source_removal(config: dict[str, Any], state: dict[str, Any], state
         "empty_cleanup": remaining_empty_cleanup,
     }
     for index, record in enumerate(moved):
+        if record.get("operation_id"):
+            attempted_ops.add(record["operation_id"])
         source_page_id = record.get("source_page_id")
         if not source_page_id:
             needs_review.append(dict(record, reason="missing source page id"))
             continue
         source_compact = notion_id(source_page_id)
         kept = {key: value for key, value in record.items() if key != "_state_bucket"}
-        prior_uncertain = uncertain_ops.get(record.get("operation_id")) if record.get("_state_bucket") == "_ledger" else None
+        if source_removal_recorded(record, state):
+            kept["needs_review"] = "Final source removal stopped: this source is already recorded as removed."
+            needs_review.append(kept)
+            remaining_by_bucket.get(record.get("_state_bucket"), []).append(kept)
+            print(f"needs review before source removal: {record.get('source_url') or source_page_id}")
+            print(f"  reason: {kept['needs_review']}")
+            continue
+        prior_uncertain = uncertain_ops.get(record.get("operation_id"))
         if record.get("archive_outcome_uncertain") or prior_uncertain:
             if prior_uncertain:
                 try:
@@ -3564,6 +3652,7 @@ def command_remove_sources(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     require_real_command_allowed(config, "remove-sources")
     state = load_json(args.state, {"batch": [], "moved": [], "skipped": []})
+    remember_completed_source_removals(state, args.state)
     if state.get("dismissed") or state.get("empty_cleanup"):
         raise WorkflowError(
             "Dismissed and empty-cleanup source rows require the normal `done` -> `confirm` cleanup path. "

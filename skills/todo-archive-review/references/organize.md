@@ -486,7 +486,12 @@ In real connector mode, validate both sides of a moved pair with the body
 gate. SQL equality alone cannot prove the target is clean: SQL can flatten
 literal markup that was copied into the target property. For a dismissal,
 recompute the fingerprint from the freshly validated body and routing
-category. The connector body gate never replaces the final scope checks or
+category. Normalize Markdown display escapes only in the connector body gate
+while corroborating the SQL row; Notion API `plain_text` is literal and must
+match the saved preview fingerprint exactly. Do not unescape `plain_text` or
+rewrite an older approval fingerprint to make it match. If the current body
+cannot satisfy that fingerprint, stop for a new preview and approval. The
+connector body gate never replaces the final scope checks or
 the separately approved `done` → `confirm` list.
 
 When final source removal succeeds, update local state. In test mode, update the matching ledger rows from `pending-removal` to `removed`. If source removal is not performed, keep the row as `pending-removal`.

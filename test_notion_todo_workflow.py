@@ -2602,6 +2602,198 @@ class DestructiveActionLedgerValidationTest(unittest.TestCase):
             real_status_config(), client, {**record, "fingerprint_version": 2}
         )
 
+    def test_real_literal_backslash_requires_the_exact_approved_fingerprint(self):
+        config = real_status_config()
+        source = real_status_source_row(
+            SOURCE_ID, name="literal slash", category="research", learnings=r"E[N\|.]"
+        )
+
+        class SourceClient(FakeClient):
+            def retrieve_page(self, page_id):
+                return source
+
+        client = SourceClient([])
+        current = workflow.real_candidate_from_notion_page(source, config)
+        self.assertEqual(current.learnings, r"E[N\|.]")
+        snapshot = workflow.Candidate.from_state(current.to_state())
+        self.assertEqual(workflow.fetch_unchanged_candidate(client, snapshot, config).learnings, r"E[N\|.]")
+
+        old_snapshot = workflow.Candidate.from_state({**current.to_state(), "learnings": "E[N|.]"})
+        old_snapshot.content_fingerprint = workflow.candidate_fingerprint(old_snapshot)
+        with self.assertRaises(workflow.WorkflowError):
+            workflow.fetch_unchanged_candidate(client, old_snapshot, config)
+
+        record = {
+            "source_page_id": SOURCE_ID,
+            "fingerprint": old_snapshot.content_fingerprint,
+            "fingerprint_version": 2,
+        }
+        with self.assertRaises(workflow.WorkflowError):
+            workflow.verify_dismissed_record_for_source_removal(config, client, record)
+        workflow.verify_dismissed_record_for_source_removal(
+            config, client, {**record, "fingerprint": workflow.candidate_fingerprint(current)}
+        )
+
+    def test_confirm_and_undo_ignore_completed_dismissals(self):
+        config = real_status_config()
+        source = real_status_source_row(SOURCE_ID, name="completed", category="research", learnings="note")
+        candidate = workflow.real_candidate_from_notion_page(source, config)
+        record = {
+            "action": "dismissed", "source_page_id": SOURCE_ID, "source_url": candidate.source_url,
+            "operation_id": "completed-op", "session_id": "session-1", "batch_id": 1,
+            "batch_number": 1, "category": candidate.category, "name": candidate.name,
+            "fingerprint": workflow.candidate_fingerprint(candidate), "fingerprint_version": 2,
+        }
+
+        class SourceClient(FakeClient):
+            def retrieve_page(self, page_id):
+                return source
+
+        for marker in ("status", "removed_list"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                config_path = Path(tmp) / "config.json"
+                state_path = Path(tmp) / "state.json"
+                self.write_json(config_path, config)
+                completed = dict(record, status="removed") if marker == "status" else dict(record)
+                state = {
+                    "batch": [{**candidate.to_state(), "number": 1}], "batch_id": 1,
+                    "dismissed": [completed], "removed": [] if marker == "status" else [dict(record, removed=True)],
+                    "awaiting_done_confirm": True,
+                }
+                self.write_json(state_path, state)
+                client = SourceClient([])
+                with patch.object(workflow, "get_client", return_value=client), patch.object(workflow, "backup_record") as backup:
+                    workflow.command_confirm(argparse.Namespace(config=config_path, state=state_path))
+                    updated = workflow.load_json(state_path, {})
+                    with self.assertRaises(workflow.WorkflowError):
+                        workflow.command_undo(argparse.Namespace(config=config_path, state=state_path, items=["1"]))
+                self.assertEqual(client.archive_calls, [])
+                backup.assert_not_called()
+                self.assertFalse(updated["awaiting_done_confirm"])
+                self.assertEqual(len(updated["removed"]), 1)
+                self.assertEqual(updated["removed"][0]["source_page_id"], SOURCE_ID)
+
+    def test_undo_never_archives_a_completed_move_target(self):
+        record = moved_record()
+        for marker in ("status", "removed_list"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                config_path = Path(tmp) / "config.json"
+                state_path = Path(tmp) / "state.json"
+                self.write_json(config_path, config())
+                state = {
+                    "batch": [workflow.Candidate.from_notion_page(page(SOURCE_ID, SOURCE_DB)).to_state()],
+                    "batch_id": 1,
+                    "moved": [dict(record, status="removed") if marker == "status" else dict(record)],
+                    "removed": [] if marker == "status" else [dict(record, removed=True)],
+                }
+                self.write_json(state_path, state)
+                client = FakeClient([ledger_page()])
+                with patch.object(workflow, "get_client", return_value=client) as get_client, patch.object(workflow, "backup_record") as backup:
+                    with self.assertRaises(workflow.WorkflowError):
+                        workflow.command_undo(argparse.Namespace(config=config_path, state=state_path, items=["1"]))
+                get_client.assert_not_called()
+                backup.assert_not_called()
+                self.assertEqual(client.archive_calls, [])
+
+    def test_removed_source_evidence_blocks_another_operation_on_that_source(self):
+        completed = dismissed_record()
+        pending = dict(dismissed_record(), operation_id="later-dismiss-op")
+        for marker in ("status", "removed_list"):
+            with self.subTest(marker=marker):
+                client = FakeClient([])
+                updated = self.run_with_files(
+                    client,
+                    {
+                        "dismissed": [pending, dict(completed, status="removed")] if marker == "status" else [pending],
+                        "removed": [] if marker == "status" else [dict(completed, removed=True)],
+                        "awaiting_done_confirm": True,
+                    },
+                    workflow.command_confirm,
+                )
+                self.assertEqual(client.archive_calls, [])
+                self.assertTrue(updated["awaiting_done_confirm"])
+                self.assertEqual(updated["needs_review"][0]["operation_id"], "later-dismiss-op")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            state_path = Path(tmp) / "state.json"
+            self.write_json(config_path, config())
+            self.write_json(state_path, {
+                "batch": [workflow.Candidate.from_notion_page(page(SOURCE_ID, SOURCE_DB)).to_state()],
+                "batch_id": 1, "moved": [moved_record()], "removed": [dict(completed, removed=True)],
+            })
+            with patch.object(workflow, "get_client") as get_client, patch.object(workflow, "backup_record") as backup:
+                with self.assertRaises(workflow.WorkflowError):
+                    workflow.command_undo(argparse.Namespace(config=config_path, state=state_path, items=["1"]))
+            get_client.assert_not_called()
+            backup.assert_not_called()
+
+    def test_status_removed_survives_confirm_then_blocks_remove_sources_and_undo(self):
+        completed = dict(dismissed_record(), status="removed")
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            state_path = Path(tmp) / "state.json"
+            self.write_json(config_path, config())
+            self.write_json(state_path, {"dismissed": [completed], "awaiting_done_confirm": True})
+            client = FakeClient([])
+            args = argparse.Namespace(config=config_path, state=state_path, items=["1"], confirm="REMOVE_SOURCES")
+            with patch.object(workflow, "get_client", return_value=client), patch.object(workflow, "backup_record") as backup:
+                workflow.command_confirm(args)
+                after_first = workflow.load_json(state_path, {})
+                self.assertEqual(len(after_first.get("removed", [])), 1)
+                self.assertEqual(after_first["removed"][0]["source_page_id"], SOURCE_ID)
+                after_first["moved"] = [dict(moved_record(), operation_id="later-move-op")]
+                after_first["awaiting_done_confirm"] = True
+                self.write_json(state_path, after_first)
+                workflow.command_remove_sources(args)
+                workflow.command_confirm(args)
+                with self.assertRaises(workflow.WorkflowError):
+                    workflow.command_undo(args)
+            updated = workflow.load_json(state_path, {})
+            self.assertEqual(client.archive_calls, [])
+            backup.assert_not_called()
+            self.assertEqual(len(updated["removed"]), 1)
+            self.assertTrue(updated["awaiting_done_confirm"])
+            self.assertEqual(updated["needs_review"][0]["operation_id"], "later-move-op")
+
+    def test_archive_interruption_preserves_later_uncertain_review(self):
+        later = dict(dismissed_record("SECOND_PAGE"), operation_id="later-op")
+        old_reason = "previous archive result unknown"
+
+        class InterruptedClient(FakeClient):
+            def archive_page(self, page_id):
+                self.archive_calls.append(page_id)
+                raise workflow.WorkflowError("connection dropped")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            state_path = Path(tmp) / "state.json"
+            self.write_json(config_path, config())
+            self.write_json(state_path, {
+                "dismissed": [dismissed_record(), later],
+                "needs_review": [{"operation_id": "later-op", "source_page_id": "SECOND_PAGE",
+                                  "archive_outcome_uncertain": True, "needs_review": old_reason}],
+                "awaiting_done_confirm": True,
+            })
+            client = InterruptedClient([])
+            with patch.object(workflow, "get_client", return_value=client), patch.object(workflow, "backup_record"):
+                workflow.command_confirm(argparse.Namespace(config=config_path, state=state_path))
+            updated = workflow.load_json(state_path, {})
+            self.assertEqual(client.archive_calls, [SOURCE_ID])
+            later_review = [item for item in updated["needs_review"] if item.get("operation_id") == "later-op"]
+            self.assertEqual(len(later_review), 1)
+            self.assertTrue(later_review[0]["archive_outcome_uncertain"])
+            self.assertEqual(later_review[0]["needs_review"], old_reason)
+            updated["dismissed"] = [later]
+            updated["needs_review"] = later_review
+            self.write_json(state_path, updated)
+            client.archive_calls.clear()
+            with patch.object(workflow, "get_client", return_value=client), patch.object(workflow, "backup_record"):
+                workflow.command_confirm(argparse.Namespace(config=config_path, state=state_path))
+            retried = workflow.load_json(state_path, {})
+            self.assertEqual(client.archive_calls, [])
+            self.assertTrue(retried["needs_review"][0]["archive_outcome_uncertain"])
+
     def test_confirm_keeps_changed_empty_cleanup_source(self):
         candidate = workflow.Candidate.from_notion_page(source_row(SOURCE_ID, name="empty item"))
         record = {
@@ -3017,7 +3209,7 @@ class DestructiveActionLedgerValidationTest(unittest.TestCase):
                 updated = workflow.load_json(state_path, {})
                 workflow.command_confirm(argparse.Namespace(config=config_path, state=state_path))
         self.assertEqual(client.archive_calls, [SOURCE_ID, second_id])
-        self.assertEqual(client.read_after_failure, [second_id])
+        self.assertEqual(client.read_after_failure, [second_id, second_id])
         self.assertEqual(backup.call_count, 1)
         self.assertEqual(backup.call_args.args[1]["source_page_id"], SOURCE_ID)
         self.assertEqual(backup.call_args.args[1]["action"], "removed")
