@@ -2094,7 +2094,7 @@ def verify_dismissed_record_for_source_removal(
         current = real_candidate_from_notion_page(source_page, config)
     else:
         current = Candidate.from_notion_page(source_page, config)
-    expected = record.get("fingerprint")
+    expected = record.get("fingerprint") or record.get("content_fingerprint")
     if not expected:
         raise WorkflowError(
             "Final source removal stopped: dismissed record is missing source content evidence. "
@@ -3428,7 +3428,17 @@ def finalize_source_removal(config: dict[str, Any], state: dict[str, Any], state
         record
         for record in moved
         if record.get("_state_bucket") in {"dismissed", "empty_cleanup"}
-        and not (record.get("source_page_id") and record.get("operation_id") and record.get("fingerprint"))
+        and not (
+            record.get("source_page_id")
+            and record.get("operation_id")
+            and (
+                record.get("fingerprint")
+                or (
+                    record.get("_state_bucket") == "dismissed"
+                    and record.get("content_fingerprint")
+                )
+            )
+        )
     ]
     incomplete.extend(
         record

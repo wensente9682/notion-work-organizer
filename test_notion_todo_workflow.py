@@ -2586,6 +2586,107 @@ class DestructiveActionLedgerValidationTest(unittest.TestCase):
         self.assertEqual(len(result["needs_review"]), 1)
         self.assertTrue(result["awaiting_done_confirm"])
 
+    def test_mixed_dismissed_and_empty_cleanup_rejects_alias_before_any_archive(self):
+        valid_dismissed = {
+            "source_page_id": "PENDING1",
+            "operation_id": "dismiss-op",
+            "fingerprint": "a" * 64,
+            "fingerprint_version": 2,
+        }
+        alias_only_empty_cleanup = {
+            "source_page_id": "PENDING2",
+            "operation_id": "empty-op",
+            "content_fingerprint": "b" * 64,
+        }
+        state = {"dismissed": [valid_dismissed], "empty_cleanup": [alias_only_empty_cleanup]}
+        client = FakeClient([])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(workflow, "get_client", return_value=client), \
+                 patch.object(workflow, "verify_dismissed_record_for_source_removal"), \
+                 patch.object(workflow, "verify_empty_cleanup_record_for_source_removal"):
+                with self.assertRaises(workflow.WorkflowError):
+                    workflow.finalize_source_removal(
+                        real_status_config(), state, Path(tmp) / "state.json"
+                    )
+
+        self.assertEqual(client.archive_calls, [])
+
+    def test_real_confirm_accepts_saved_content_fingerprint_field(self):
+        source = real_status_source_row(
+            "PENDING", name="pending item", category="research", learnings="note"
+        )
+        candidate = workflow.real_candidate_from_notion_page(source, real_status_config())
+        record = {
+            "source_page_id": "PENDING",
+            "source_url": candidate.source_url,
+            "category": candidate.category,
+            "name": candidate.name,
+            "operation_id": "dismiss-op",
+            "session_id": "session-1",
+            "content_fingerprint": workflow.candidate_fingerprint(candidate),
+            "fingerprint_version": 2,
+        }
+
+        class SourceClient(FakeClient):
+            def retrieve_page(self, page_id):
+                return source
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "real_profile.json"
+            state_path = Path(tmp) / "state.json"
+            self.write_json(config_path, real_status_config())
+            self.write_json(state_path, {
+                "dismissed": [record],
+                "skipped": [],
+                "awaiting_done_confirm": True,
+            })
+            client = SourceClient([])
+            args = argparse.Namespace(config=config_path, state=state_path)
+
+            with patch.object(workflow, "get_client", return_value=client), patch.object(workflow, "backup_record"):
+                workflow.command_confirm(args)
+
+        self.assertEqual(client.archive_calls, ["PENDING"])
+
+
+    def test_real_confirm_rejects_missing_saved_fingerprint_evidence(self):
+        source = real_status_source_row(
+            "PENDING", name="pending item", category="research", learnings="note"
+        )
+        candidate = workflow.real_candidate_from_notion_page(source, real_status_config())
+        record = {
+            "source_page_id": "PENDING",
+            "source_url": candidate.source_url,
+            "category": candidate.category,
+            "name": candidate.name,
+            "operation_id": "dismiss-op",
+            "session_id": "session-1",
+            "fingerprint_version": 2,
+        }
+
+        class SourceClient(FakeClient):
+            def retrieve_page(self, page_id):
+                return source
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "real_profile.json"
+            state_path = Path(tmp) / "state.json"
+            self.write_json(config_path, real_status_config())
+            self.write_json(state_path, {
+                "dismissed": [record],
+                "skipped": [],
+                "awaiting_done_confirm": True,
+            })
+            client = SourceClient([])
+            args = argparse.Namespace(config=config_path, state=state_path)
+
+            with patch.object(workflow, "get_client", return_value=client), patch.object(workflow, "backup_record"):
+                with self.assertRaises(workflow.WorkflowError):
+                    workflow.command_confirm(args)
+
+        self.assertEqual(client.archive_calls, [])
+
     def test_real_dismiss_without_snapshot_requires_versioned_fingerprint(self):
         source = real_status_source_row(SOURCE_ID, name="a -> b", category="research", learnings="note")
         candidate = workflow.real_candidate_from_notion_page(source, real_status_config())
